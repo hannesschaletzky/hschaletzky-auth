@@ -17,10 +17,29 @@ import { consentPage, errorPage } from './pages.js';
 export interface AppOptions {
   db: Database;
   auth: Auth;
+  /** Public origin of this server, e.g. https://auth.example.com (no trailing slash). */
+  publicBaseUrl: string;
 }
 
 /** The query string exactly as received: the OAuth request is signed over it. */
 const rawQuery = (req: Request): string => req.originalUrl.split('?')[1] ?? '';
+
+/**
+ * True if a form POST comes from a page of this very origin.
+ *
+ * The consent handler calls Better Auth directly (auth.api), and Better Auth only checks the origin
+ * for requests through its own router. Browsers send the SameSite=Lax session cookie with POSTs
+ * from sibling subdomains too (same-site, e.g. a page on another *.example.com host), so without
+ * this check such a page could submit the owner's consent for an authorization request it started.
+ *
+ * Our pages use `Referrer-Policy: no-referrer`, which makes browsers send `Origin: null` even for
+ * same-origin form posts. Then Fetch Metadata decides: only `Sec-Fetch-Site: same-origin` passes.
+ */
+export function isSameOriginPost(req: Request, publicBaseUrl: string): boolean {
+  const origin = req.get('origin');
+  if (origin && origin !== 'null') return origin === publicBaseUrl;
+  return req.get('sec-fetch-site') === 'same-origin';
+}
 
 /** Sends a Better Auth API response on: cookies as set, then the redirect target it names. */
 async function forwardRedirect(res: Response, response: globalThis.Response): Promise<void> {
@@ -38,7 +57,7 @@ async function forwardRedirect(res: Response, response: globalThis.Response): Pr
   res.status(400).type('html').send(errorPage('The request has expired. Please start again.'));
 }
 
-export function createApp({ db, auth }: AppOptions): Express {
+export function createApp({ db, auth, publicBaseUrl }: AppOptions): Express {
   const app = express();
   app.disable('x-powered-by');
   // Behind Caddy: use X-Forwarded-For from exactly one proxy hop.
@@ -124,6 +143,14 @@ export function createApp({ db, auth }: AppOptions): Express {
     CONSENT_PATH,
     express.urlencoded({ extended: false, limit: '16kb' }),
     async (req, res) => {
+      if (!isSameOriginPost(req, publicBaseUrl)) {
+        log.warn('consent rejected: cross-origin post', {
+          origin: req.get('origin') ?? null,
+          fetchSite: req.get('sec-fetch-site') ?? null,
+        });
+        res.status(403).type('html').send(errorPage('Please confirm on the consent page itself.'));
+        return;
+      }
       const body = req.body as { accept?: unknown; oauth_query?: unknown };
       const response = await auth.api.oauth2Consent({
         body: {

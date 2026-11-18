@@ -7,7 +7,7 @@ import { log } from './log.js';
 const config = loadAppConfig();
 const database = createDatabase(config.databaseUrl);
 const auth = createAuth({ db: database.db, config });
-const app = createApp({ db: database.db, auth });
+const app = createApp({ db: database.db, auth, publicBaseUrl: config.publicBaseUrl });
 
 const server = app.listen(config.port, () => {
   log.info('server listening', { port: config.port, resources: config.resources.length });

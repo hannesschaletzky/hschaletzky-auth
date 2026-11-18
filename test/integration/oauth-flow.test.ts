@@ -59,7 +59,7 @@ beforeAll(async () => {
     config,
     lookupGithubUser: () => Promise.resolve(githubUser),
   });
-  late.app = createApp({ db: database.db, auth });
+  late.app = createApp({ db: database.db, auth, publicBaseUrl: baseUrl });
 
   // Fake GitHub's token endpoint; everything else (our own server) goes through.
   const realFetch = globalThis.fetch;
@@ -195,26 +195,39 @@ async function authorize(challenge: string, resource = RESOURCE) {
   return { visit, callback };
 }
 
-/** Full happy path including consent; returns the client's code. */
+/** Opens the consent page in this browser session; returns the signed OAuth query of its form. */
+async function consentQuery(visit: ReturnType<typeof browser>, consentUrl: URL) {
+  const consent = await visit(consentUrl.toString());
+  expect(consent.status).toBe(200);
+  const html = await consent.text();
+  expect(html).toContain('Claude');
+  return /name="oauth_query" value="([^"]*)"/.exec(html)?.[1]?.replaceAll('&amp;', '&') ?? '';
+}
+
+/** Submits the consent form; `headers` stand in for what the browser adds on its own. */
+function postConsent(
+  visit: ReturnType<typeof browser>,
+  oauthQuery: string,
+  headers: Record<string, string>,
+) {
+  return visit('/consent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
+    body: new URLSearchParams({ accept: 'true', oauth_query: oauthQuery }).toString(),
+  });
+}
+
+/** What a browser sends with our own consent form: no-referrer turns Origin into "null". */
+const SAME_ORIGIN_FORM = { Origin: 'null', 'Sec-Fetch-Site': 'same-origin' };
+
 /** Full happy path; consents on the consent page when asked. Returns the client's code. */
 async function loginAndConsent(challenge: string, resource = RESOURCE) {
   const { visit, callback } = await authorize(challenge, resource);
   expect(callback.status).toBe(302);
   let redirect = location(callback);
   if (redirect.pathname === '/consent') {
-    const consent = await visit(redirect.toString());
-    expect(consent.status).toBe(200);
-    const html = await consent.text();
-    expect(html).toContain('Claude');
-    const oauthQuery = /name="oauth_query" value="([^"]*)"/
-      .exec(html)?.[1]
-      ?.replaceAll('&amp;', '&');
-
-    const toClient = await visit('/consent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ accept: 'true', oauth_query: oauthQuery ?? '' }).toString(),
-    });
+    const oauthQuery = await consentQuery(visit, redirect);
+    const toClient = await postConsent(visit, oauthQuery, SAME_ORIGIN_FORM);
     expect(toClient.status).toBe(302);
     redirect = location(toClient);
   }
@@ -254,6 +267,30 @@ describe('authorization server', () => {
   it('registers clients only with allowed redirect URIs', async () => {
     expect((await register(['https://attacker.example/cb'])).status).toBe(400);
     expect((await register([CALLBACK, 'https://attacker.example/cb'])).status).toBe(400);
+  });
+
+  // Runs before any consent is stored for the client, so the consent page still appears.
+  it('accepts consent only from its own page, not from sibling subdomains', async () => {
+    const { visit, callback } = await authorize(pkce().challenge);
+    expect(location(callback).pathname).toBe('/consent');
+    const oauthQuery = await consentQuery(visit, location(callback));
+
+    // Same session cookie, valid signed query: only the request's origin differs.
+    const forged: Record<string, string>[] = [
+      { Origin: 'https://preview.example.test', 'Sec-Fetch-Site': 'same-site' },
+      { Origin: 'null', 'Sec-Fetch-Site': 'same-site' },
+      { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
+      {},
+    ];
+    for (const headers of forged) {
+      const res = await postConsent(visit, oauthQuery, headers);
+      expect(res.status, JSON.stringify(headers)).toBe(403);
+      expect(res.headers.get('location')).toBeNull();
+    }
+
+    // Nothing was stored: the next authorization still asks (the next test relies on that too).
+    const again = await authorize(pkce().challenge);
+    expect(location(again.callback).pathname).toBe('/consent');
   });
 
   it('asks for consent once per client, then remembers it', async () => {
